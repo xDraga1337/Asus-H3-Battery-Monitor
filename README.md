@@ -6,7 +6,7 @@ The project reads battery data directly from the headset dongle using a reverse-
 
 Current version:
 
-- v0.0.2 Alpha
+- v0.0.3 Alpha
 
 For more in depth  details, usage, limitations, measured battery data, etc.. check out:
 
