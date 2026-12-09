@@ -47,3 +47,6 @@ out/
 
 # Personal notes
 /notes/muistio
+
+# Local battery calibration sessions
+/logs/

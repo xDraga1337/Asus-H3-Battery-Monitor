@@ -12,7 +12,8 @@ if ($env:OS -ne 'Windows_NT') {
 $repo = $PSScriptRoot
 $project = Join-Path $repo 'src\AsusH3BatteryMonitor.csproj'
 $dev = Join-Path $repo 'dev'
-$exe = Join-Path $dev 'AsusH3BatteryMonitor.exe'
+$exe = Join-Path $dev 'AsusH3BatteryMonitor_dev.exe'
+$legacyExe = Join-Path $dev 'AsusH3BatteryMonitor.exe'
 
 function Invoke-Checked {
     param([string]$File, [string[]]$Arguments)
@@ -62,6 +63,7 @@ try {
     Push-Location $work
     try {
         Write-Host "Building with $dotnet (SDK $sdk)"
+        Invoke-Checked -File $dotnet -Arguments @('clean', $project, '--configuration', 'Release', '--runtime', 'win-x64')
         Invoke-Checked -File $dotnet -Arguments @('run', '--project', $project, '--configuration', 'Release', '-p:RestoreLockedMode=true', '--', '--self-test')
         Invoke-Checked -File $dotnet -Arguments @('publish', $project, '--configuration', 'Release', '--runtime', 'win-x64', '--self-contained', 'true', '-p:PublishSingleFile=true', '-p:RestoreLockedMode=true', '--no-restore', '--output', $staging)
         $freshExe = Join-Path $staging 'AsusH3BatteryMonitor.exe'
@@ -70,6 +72,9 @@ try {
         }
         Copy-Item -LiteralPath $freshExe -Destination $exe
         Invoke-Checked -File $exe -Arguments @('--self-test')
+        if (Test-Path -LiteralPath $legacyExe -PathType Leaf) {
+            Remove-Item -LiteralPath $legacyExe -Force
+        }
     }
     finally { Pop-Location }
     Write-Host "Development build verified: $exe"

@@ -81,40 +81,81 @@ internal static class Program
 
     private static void RunMenu(bool diagnostic, int delayMs)
     {
+        // Resolve on toggle so invalid logging configuration cannot stop HID reads.
+        BatteryCsvLogger? logging = null;
+        string? loggingPathError = null;
+        using var loggerLifetime = new LoggingLifetime(() => logging);
         using var refresh = new InteractiveRefresh(writer =>
-            ReadBattery(diagnostic, delayMs, inspectOnly: false, writer, writer));
+        {
+            BatteryReading? reading = null;
+            int status = ReadBattery(diagnostic, delayMs, inspectOnly: false, writer, writer,
+                value => reading = value);
+            return status == 0 ? reading : null;
+        }, onCompleted: result => logging?.Record(result));
         var clock = Stopwatch.StartNew();
         string display = "Reading battery...";
+        var renderer = new ConsoleRows();
+        long displayedSecond = -1;
         bool redraw = true;
-        while (true)
+        int exitRequested = 0;
+        ConsoleCancelEventHandler cancel = (_, e) =>
         {
-            // Drain input before scheduling work, so Q and A/OFF cannot leave a
-            // queued timer callback or a second transaction behind.
-            while (Console.KeyAvailable)
+            e.Cancel = true;
+            Interlocked.Exchange(ref exitRequested, 1);
+        };
+        Console.CancelKeyPress += cancel;
+        try
+        {
+            while (Volatile.Read(ref exitRequested) == 0)
             {
-                var key = Console.ReadKey(true).Key;
-                if (key == ConsoleKey.Q) return;
-                if (key == ConsoleKey.A) { refresh.ToggleAutomatic(); redraw = true; }
-                if (key == ConsoleKey.R) refresh.RequestManual();
-                if (key == ConsoleKey.I) { refresh.CycleInterval(clock.Elapsed); redraw = true; }
-            }
+                // Drain input before scheduling work, so Q and A/OFF cannot leave a
+                // queued timer callback or a second transaction behind.
+                while (Console.KeyAvailable)
+                {
+                    var key = Console.ReadKey(true).Key;
+                    if (key == ConsoleKey.Q) return;
+                    if (key == ConsoleKey.A) { refresh.ToggleAutomatic(); redraw = true; }
+                    if (key == ConsoleKey.L)
+                    {
+                        try
+                        {
+                            logging ??= new BatteryCsvLogger(BatteryLogPaths.Resolve());
+                            logging.Toggle();
+                            loggingPathError = null;
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
+                        { loggingPathError = "Battery logging error: " + ex.Message; }
+                        redraw = true;
+                    }
+                    if (key == ConsoleKey.R) refresh.RequestManual();
+                    if (key == ConsoleKey.I) { refresh.CycleInterval(clock.Elapsed); redraw = true; }
+                }
 
-            if (refresh.Update(clock.Elapsed) is string result)
-            {
-                display = result;
-                redraw = true;
+                if (refresh.Update(clock.Elapsed) is string result)
+                {
+                    display = result;
+                    redraw = true;
+                }
+                long currentSecond = (long)clock.Elapsed.TotalSeconds;
+                if (currentSecond != displayedSecond) redraw = true;
+                if (redraw || renderer.SizeChanged)
+                {
+                    using var frame = new StringWriter();
+                    BatteryDisplay.Print(refresh.State, frame);
+                    frame.WriteLine();
+                    frame.WriteLine($"Automatic refresh: {(refresh.Automatic ? "ON" : "OFF")} ({refresh.Interval.TotalSeconds:0} seconds)");
+                    frame.WriteLine($"Logging: {(logging?.Enabled == true ? "ON" : "OFF")}");
+                    frame.WriteLine("[R] Refresh  [A] Auto  [I] Interval  [L] Logging  [Q] Quit");
+                    frame.WriteLine(logging?.Enabled == true ? $"CSV: {logging.FilePath}" : "");
+                    frame.WriteLine(loggingPathError ?? logging?.Error);
+                    frame.Write(display);
+                    redraw = !renderer.Draw(frame.ToString());
+                    displayedSecond = currentSecond;
+                }
+                Thread.Sleep(25);
             }
-            if (redraw)
-            {
-                Console.Clear();
-                Console.Write(display);
-                Console.WriteLine();
-                Console.WriteLine($"Automatic refresh: {(refresh.Automatic ? "ON" : "OFF")} ({refresh.Interval.TotalSeconds:0} seconds)");
-                Console.WriteLine("[R] Refresh    [A] Toggle automatic refresh    [I] Cycle interval    [Q] Quit");
-                redraw = false;
-            }
-            Thread.Sleep(25);
         }
+        finally { Console.CancelKeyPress -= cancel; }
         // Dispose stops scheduling and allows the one active A/B/C/D sequence
         // to close its stream. Never interrupt the captured cleanup packet.
     }
@@ -123,7 +164,7 @@ internal static class Program
     // once, D cleanup completes, and the using stream is closed before the menu.
     // A failed attempt returns its status rather than ending the interactive app.
     private static int ReadBattery(bool diagnostic, int delayMs, bool inspectOnly,
-        TextWriter? output = null, TextWriter? error = null)
+        TextWriter? output = null, TextWriter? error = null, Action<BatteryReading>? onReading = null)
     {
         output ??= Console.Out;
         error ??= Console.Error;
@@ -135,7 +176,7 @@ internal static class Program
                 if (diagnostic) output.WriteLine($"[{watch.Elapsed.TotalMilliseconds,10:F3} ms] {text}");
             }
 
-            Log("ASUS TUF Gaming H3 Wireless monitor v0.0.2 Alpha; HidSharp 2.6.4; Windows x64.");
+            Log("ASUS TUF Gaming H3 Wireless monitor v0.0.3 Alpha; HidSharp 2.6.4; Windows x64.");
             Log($"Target VID=0B05 PID=1963 MI_03 usagePage=FF00 usage=0001; delay={delayMs} ms.");
             Log("Only the user-provided capture packets are enabled. Setup/closing packet meanings are unconfirmed.");
 
@@ -222,7 +263,15 @@ internal static class Program
             }
 
             // Presentation is separate from the unchanged protocol parser and HID transaction.
-            BatteryDisplay.Print(new BatteryReading(Protocol.Parse(result.Response).Millivolts), output);
+            var reading = new BatteryReading(Protocol.Parse(result.Response).Millivolts);
+            if (onReading is not null) onReading(reading);
+            else
+            {
+                var clock = TimeProvider.System;
+                var state = new MonitoringState(clock);
+                state.Apply(new BatteryQueryResult(reading, clock.GetLocalNow(), clock.GetTimestamp(), ""));
+                BatteryDisplay.Print(state, output);
+            }
             return 0;
         }
         catch (Exception ex)
@@ -274,11 +323,12 @@ internal static class Program
 
     private static void PrintHelp()
     {
-        Console.WriteLine("AsusH3BatteryMonitor v0.0.2 Alpha");
+        Console.WriteLine("AsusH3BatteryMonitor v0.0.3 Alpha");
         Console.WriteLine("AsusH3BatteryMonitor.exe [--diagnostic] [--delay 20|35|50|100] [--inspect]");
-        Console.WriteLine("Default: read battery with 35 ms waits; [R] Refresh, [A] Auto ON/OFF, [I] Cycle interval, [Q] Quit (no Enter).");
+        Console.WriteLine("Default: read battery with 35 ms waits; [R] Refresh, [A] Auto ON/OFF, [I] Cycle interval, [L] Logging ON/OFF, [Q] Quit (no Enter).");
         Console.WriteLine("Auto refresh defaults OFF; enabling queries immediately, then at the selected interval (default 5 seconds). Each refresh opens a fresh HID connection and performs one A/B/C/D transaction. Redirected runs read once.");
         Console.WriteLine("I cycles 5/15/30/60 seconds and resets the next poll from the change; while OFF it selects without querying.");
+        Console.WriteLine("L toggles CSV logging (default OFF); development logs use repository logs/, standalone copies use Local AppData. ASUSH3_LOG_DIRECTORY overrides with an absolute path.");
         Console.WriteLine("Battery percentage is approximate: >=3950 mV=100%, >=3850=75%, >=3750=50%, >=3500=25%, below=0% (critically low).");
         Console.WriteLine("Charging detection is unconfirmed; voltage-based percentages can be misleading while charging.");
         Console.WriteLine("--diagnostic: show verbose HID metadata, packets, timestamps and response bytes.");
@@ -286,6 +336,12 @@ internal static class Program
         Console.WriteLine("--self-test: offline synthetic checks only; never access DeviceList or HID devices.");
         Console.WriteLine("No custom packets, automatic delay sweep, firmware or configuration commands.");
         Console.WriteLine("Exit codes: 0=match/inspection/checks OK; 1=arguments/platform; 2=pattern mismatch; 3=IO/check failure; 4=selection refused.");
+    }
+
+    // Declared before the refresh controller so active query cleanup/logging finishes first.
+    private sealed class LoggingLifetime(Func<BatteryCsvLogger?> current) : IDisposable
+    {
+        public void Dispose() => current()?.Dispose();
     }
 
     private sealed class HidTransport(HidStream stream) : IFeatureTransport

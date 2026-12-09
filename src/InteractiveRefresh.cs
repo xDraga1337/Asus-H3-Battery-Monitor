@@ -2,12 +2,15 @@ namespace AsusH3BatteryProbe;
 
 // Only the console thread calls this controller. The sole worker owns a complete
 // query and private output buffer; it never writes to the live console.
-internal sealed class InteractiveRefresh(Action<TextWriter> query) : IDisposable
+internal sealed class InteractiveRefresh(Func<TextWriter, BatteryReading?> query, TimeProvider? timeProvider = null,
+    Action<BatteryQueryResult>? onCompleted = null) : IDisposable
 {
     private static readonly int[] IntervalSeconds = [5, 15, 30, 60];
     private int intervalIndex;
     internal TimeSpan Interval => TimeSpan.FromSeconds(IntervalSeconds[intervalIndex]);
-    private Task<string>? active;
+    private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
+    internal MonitoringState State { get; } = new(timeProvider ?? TimeProvider.System);
+    private Task<BatteryQueryResult>? active;
     private bool manualRequested = true; // Preserve the initial startup reading.
     private bool automaticRequested;
     private bool stopped;
@@ -42,7 +45,9 @@ internal sealed class InteractiveRefresh(Action<TextWriter> query) : IDisposable
         if (active is not null)
         {
             if (!active.IsCompleted) return null;
-            result = active.GetAwaiter().GetResult();
+            var completed = active.GetAwaiter().GetResult();
+            State.Apply(completed);
+            result = completed.Output;
             active = null; // ReadBattery has closed its stream, including on failure.
         }
         if (manualRequested || automaticRequested || (Automatic && now >= nextRefresh))
@@ -53,14 +58,28 @@ internal sealed class InteractiveRefresh(Action<TextWriter> query) : IDisposable
             active = Task.Run(() =>
             {
                 using var output = new StringWriter();
-                try { query(output); }
+                BatteryReading? reading = null;
+                DateTimeOffset localTime = default;
+                long timestamp = 0;
+                try
+                {
+                    reading = query(output);
+                    if (reading is not null)
+                    {
+                        localTime = clock.GetLocalNow();
+                        timestamp = clock.GetTimestamp();
+                    }
+                }
                 catch (Exception ex)
                 {
+                    reading = null;
                     // A polling/presentation failure must not kill the menu.
                     output.WriteLine("Headset not connected or unavailable.");
                     output.WriteLine($"Refresh failed: {ex.GetType().Name}: {ex.Message}");
                 }
-                return output.ToString();
+                var completed = new BatteryQueryResult(reading, localTime, timestamp, output.ToString());
+                onCompleted?.Invoke(completed);
+                return completed;
             });
         }
         return result;

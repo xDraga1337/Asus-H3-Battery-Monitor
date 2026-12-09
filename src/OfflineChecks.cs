@@ -108,10 +108,188 @@ internal static class OfflineChecks
             "concise summary, critical-low label and future charging presentation");
         Check(new BatteryReading(4303).IsCharging is null,
             "high voltage alone does not claim charging detection");
+        var writes = new List<(int Row, string Text)>();
+        ConsoleRows.WriteChanges(["Connected", "Logging: ON", "CSV: log.csv", "Reading age: 59 seconds"],
+            ["Stale", "Logging: OFF", "", "Reading age: 1 minute"], 4, 30, false,
+            (row, value) => writes.Add((row, value)));
+        Check(writes.SequenceEqual(new[] { (0, "Stale    "), (1, "Logging: OFF"), (2, "            "),
+            (3, "Reading age: 1 minute  ") }), "shorter status and age overwrite old text and CSV row is erased");
+        writes.Clear();
+        ConsoleRows.WriteChanges(["Stale", "Logging: OFF"], ["Connected", "Logging: OFF"], 2, 20, false,
+            (row, value) => writes.Add((row, value)));
+        Check(writes.SequenceEqual(new[] { (0, "Connected") }), "reconnection updates only the changed row");
+        writes.Clear();
+        ConsoleRows.WriteChanges(["Connected"], ["Connected"], 2, 12, true,
+            (row, value) => writes.Add((row, value)));
+        Check(writes.SequenceEqual(new[] { (0, "Connected   "), (1, "            ") }),
+            "resize repaints current rows and blanks no-longer-used rows");
+        CheckBatteryLogging(Check);
+        CheckMonitoringState(Check);
+        CheckMonitoringRefresh(Check);
+        CheckQueryCompletionTime(Check);
         CheckAutomaticRefresh(Check);
         CheckRefreshIntervals(Check);
         Console.WriteLine($"OFFLINE CHECKS PASSED: {checks}. Synthetic data only; no HID enumeration or device access.");
         return 0;
+    }
+
+    private static void CheckBatteryLogging(Action<bool, string> check)
+    {
+        static string[] Lines(string path)
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var reader = new StreamReader(stream);
+            var lines = new List<string>();
+            while (reader.ReadLine() is string line) lines.Add(line);
+            return lines.ToArray();
+        }
+        string root = Path.Combine(Path.GetTempPath(), "AsusH3Logging-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            string directory = Path.Combine(root, "logs");
+            var time = new DateTimeOffset(2026, 11, 14, 14, 0, 0, TimeSpan.FromHours(2));
+            BatteryQueryResult Sample(long id) => new(new BatteryReading(4020), time.AddSeconds(id), id, "");
+            using var logger = new BatteryCsvLogger(directory);
+            logger.Record(Sample(1));
+            check(!logger.Enabled && !Directory.Exists(directory), "logging defaults OFF and creates nothing");
+            logger.Toggle();
+            string first = logger.FilePath!;
+            check(logger.Enabled && File.Exists(first), "enable creates directory and CSV session");
+            check(Lines(first).SequenceEqual(new[] { "timestamp,voltage_mv,estimated_percent" }),
+                "CSV header flushed immediately without cached measurement");
+            logger.Record(Sample(1));
+            check(Lines(first).Length == 1, "enabling does not replay a consumed cached result");
+            var culture = System.Globalization.CultureInfo.CurrentCulture;
+            try
+            {
+                System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("fi-FI");
+                logger.Record(Sample(2));
+            }
+            finally { System.Globalization.CultureInfo.CurrentCulture = culture; }
+            check(Lines(first)[1] == "2026-11-14T14:00:02.0000000+02:00,4020,100",
+                "CSV invariant ISO timestamp with offset, raw mV and provisional percent");
+            logger.Record(Sample(2));
+            logger.Record(Sample(1));
+            logger.Record(new BatteryQueryResult(null, time, 3, "failed"));
+            check(Lines(first).Length == 2, "duplicate, older and failed results never add rows");
+            logger.Record(Sample(4));
+            check(Lines(first)[2].StartsWith("2026-11-14T14:00:04"), "fresh successes stay in acquisition order and flush per row");
+            logger.Toggle();
+            logger.Record(Sample(5));
+            using (new FileStream(first, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+            check(!logger.Enabled && Lines(first).Length == 3, "disable closes file and stops writing");
+            logger.Toggle();
+            string second = logger.FilePath!;
+            check(second != first && Lines(first).Length == 3, "rapid session restart uses distinct filename without overwriting");
+            logger.Record(Sample(5));
+            check(Lines(second).Length == 1, "restart never replays reading received while OFF");
+            logger.Dispose();
+            using (new FileStream(second, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+            check(!logger.Enabled, "dispose closes active session cleanly");
+
+            string blocked = Path.Combine(root, "blocked");
+            File.WriteAllText(blocked, "not a directory");
+            using var badDirectory = new BatteryCsvLogger(blocked);
+            badDirectory.Toggle();
+            check(!badDirectory.Enabled && badDirectory.Error!.Contains("Battery logging error"), "directory creation failure is clear and contained");
+            using var badFile = new BatteryCsvLogger(directory, _ => throw new UnauthorizedAccessException("Synthetic denied file"));
+            badFile.Toggle();
+            check(!badFile.Enabled && badFile.Error!.Contains("Synthetic denied file"), "file creation failure is contained");
+            var failing = new FailingLogWriter();
+            using var badWrite = new BatteryCsvLogger(directory, _ => failing);
+            badWrite.Toggle();
+            failing.Fail = true;
+            badWrite.Record(Sample(10));
+            check(!badWrite.Enabled && badWrite.Error is not null && failing.Closed, "row write failure disables logging and closes writer");
+            failing = new FailingLogWriter();
+            badWrite.Toggle();
+            check(badWrite.Enabled && badWrite.Error is null, "logging can restart after write failure");
+            failing.FailFlush = true;
+            badWrite.Record(Sample(11));
+            check(!badWrite.Enabled && badWrite.Error is not null, "flush failure is contained");
+            using var badClose = new BatteryCsvLogger(directory, _ => new FailingLogWriter { FailClose = true });
+            badClose.Toggle();
+            badClose.Dispose();
+            check(!badClose.Enabled && badClose.Error is not null, "close failure is contained");
+
+            string repo = Path.Combine(root, "repo");
+            Directory.CreateDirectory(Path.Combine(repo, "src"));
+            File.WriteAllText(Path.Combine(repo, "src", "AsusH3BatteryMonitor.csproj"), "");
+            File.WriteAllText(Path.Combine(repo, "build-dev.ps1"), "");
+            check(BatteryLogPaths.Resolve(Path.Combine(repo, "dev"), "") == Path.Combine(repo, "logs"), "dev executable resolves repository logs independently of CWD");
+            check(BatteryLogPaths.Resolve(Path.Combine(repo, "tmp", "build", "Release"), "") == Path.Combine(repo, "logs"), "nested build layout resolves repository logs");
+            string standalone = BatteryLogPaths.Resolve(root, "");
+            check(standalone == Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AsusH3BatteryMonitor", "logs"), "standalone defaults to user Local AppData");
+            check(BatteryLogPaths.Resolve(root, directory) == directory, "absolute configured standalone directory takes precedence");
+            bool rejected = false;
+            try { BatteryLogPaths.Resolve(root, "relative"); } catch (ArgumentException) { rejected = true; }
+            check(rejected, "relative configured directory rejected instead of relying on CWD");
+
+            using var integration = new BatteryCsvLogger(Path.Combine(root, "integration"));
+            integration.Toggle();
+            int calls = 0;
+            using var refresh = new InteractiveRefresh(_ => ++calls == 2 ? null : new BatteryReading(3917), onCompleted: integration.Record);
+            void Collect(TimeSpan now)
+            {
+                refresh.Update(now);
+                if (!SpinWait.SpinUntil(() => refresh.Update(now) is not null, TimeSpan.FromSeconds(5)))
+                    throw new TimeoutException("Logging integration result not collected");
+            }
+            Collect(TimeSpan.Zero);
+            refresh.Update(TimeSpan.FromSeconds(1));
+            check(Lines(integration.FilePath!).Length == 2, "one startup success logs once despite cached UI update");
+            refresh.RequestManual();
+            Collect(TimeSpan.FromSeconds(2));
+            check(Lines(integration.FilePath!).Length == 2 && refresh.State.IsStale, "failed manual query preserves stale state without logging it");
+            refresh.ToggleAutomatic();
+            Collect(TimeSpan.FromSeconds(3));
+            Collect(TimeSpan.FromSeconds(8));
+            refresh.RequestManual();
+            Collect(TimeSpan.FromSeconds(9));
+            check(Lines(integration.FilePath!).Length == 5, "automatic and manual successes each log exactly once");
+            integration.Toggle();
+            refresh.RequestManual();
+            Collect(TimeSpan.FromSeconds(10));
+            check(Lines(integration.FilePath!).Length == 5 && refresh.State.IsConnected, "logging OFF leaves HID refresh working");
+            using var failedLogging = new BatteryCsvLogger(directory, _ => throw new IOException("Synthetic failure"));
+            failedLogging.Toggle();
+            using var healthyRefresh = new InteractiveRefresh(_ => new BatteryReading(3917), onCompleted: failedLogging.Record);
+            healthyRefresh.Update(TimeSpan.Zero);
+            check(SpinWait.SpinUntil(() => healthyRefresh.Update(TimeSpan.Zero) is not null, TimeSpan.FromSeconds(5)) && healthyRefresh.State.IsConnected,
+                "logging file failure cannot interrupt successful query delivery");
+            using var exitLogger = new BatteryCsvLogger(Path.Combine(root, "exit"));
+            exitLogger.Toggle();
+            var exiting = new InteractiveRefresh(_ => new BatteryReading(3917), onCompleted: exitLogger.Record);
+            exiting.Update(TimeSpan.Zero);
+            exiting.Dispose();
+            check(Lines(exitLogger.FilePath!).Length == 2, "quit drains and logs the active successful query before logger disposal");
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private sealed class FailingLogWriter : StringWriter
+    {
+        internal bool Fail;
+        internal bool FailFlush;
+        internal bool FailClose;
+        internal bool Closed;
+        public override void WriteLine(string? value)
+        {
+            if (Fail) throw new IOException("Synthetic write failure");
+            base.WriteLine(value);
+        }
+        public override void Flush()
+        {
+            if (FailFlush) throw new IOException("Synthetic flush failure");
+            base.Flush();
+        }
+        protected override void Dispose(bool disposing)
+        {
+            Closed = true;
+            if (FailClose) throw new IOException("Synthetic close failure");
+            base.Dispose(disposing);
+        }
     }
 
     private static void CheckAutomaticRefresh(Action<bool, string> check)
@@ -134,6 +312,7 @@ internal static class OfflineChecks
                     throw new TimeoutException("Synthetic query was not released");
                 if (attempt == 2) throw new IOException("Synthetic disconnect");
                 output.WriteLine("Synthetic battery reading " + attempt);
+                return new BatteryReading(3864);
             }
             finally
             {
@@ -219,6 +398,7 @@ internal static class OfflineChecks
             if (!release.Wait(TimeSpan.FromSeconds(5)))
                 throw new TimeoutException("Synthetic interval query was not released");
             output.WriteLine("Synthetic interval reading");
+            return new BatteryReading(3864);
         });
         void Collect(TimeSpan now)
         {
@@ -282,6 +462,170 @@ internal static class OfflineChecks
         refresh.Update(now + TimeSpan.FromHours(1));
         check(calls == activeCalls + 1 && refresh.Interval == TimeSpan.FromSeconds(30),
             "changing interval after disabling polling leaves it OFF without querying");
+    }
+
+    private sealed class ControlledClock : TimeProvider
+    {
+        internal DateTimeOffset WallTime = new(2026, 11, 4, 12, 0, 0, TimeSpan.Zero);
+        internal long Ticks;
+        internal Action? TimestampCaptured;
+        public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.Utc;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override DateTimeOffset GetUtcNow() => WallTime;
+        public override long GetTimestamp()
+        {
+            long timestamp = Ticks;
+            TimestampCaptured?.Invoke();
+            return timestamp;
+        }
+        internal void Advance(TimeSpan elapsed)
+        {
+            Ticks += elapsed.Ticks;
+            WallTime += elapsed;
+        }
+    }
+
+    private static void CheckMonitoringState(Action<bool, string> check)
+    {
+        var clock = new ControlledClock();
+        var state = new MonitoringState(clock);
+        BatteryQueryResult Result(BatteryReading? reading) =>
+            new(reading, clock.GetLocalNow(), clock.GetTimestamp(), "");
+        string Display()
+        {
+            using var output = new StringWriter();
+            BatteryDisplay.Print(state, output);
+            return output.ToString();
+        }
+        check(state.LastReading is null && state.LastSuccessfulReading is null &&
+            state.ReadingAge is null && !state.IsConnected && !state.IsStale,
+            "no success has no reading, timestamp or age");
+        state.Apply(Result(null));
+        check(Display().Contains("Battery: Unavailable") && Display().Contains("Last successful reading: Never") &&
+            Display().Contains("Reading age: Unavailable"), "first failed query displays unavailable without a fabricated reading");
+        var first = new BatteryReading(3864);
+        var firstTime = clock.GetLocalNow();
+        state.Apply(Result(first));
+        check(state.LastReading == first && state.LastSuccessfulReading == firstTime &&
+            state.ReadingAge == TimeSpan.Zero && state.IsConnected && !state.IsStale,
+            "first success records data, local timestamp and fresh connection");
+        check(Display().Contains("Battery: 75%") && Display().Contains("Status: Connected") &&
+            Display().Contains("2026-11-04 12:00:00 +00:00") && !Display().Contains("STALE"),
+            "fresh display includes local timestamp and connected status");
+        clock.Advance(TimeSpan.FromSeconds(12));
+        check(state.ReadingAge == TimeSpan.FromSeconds(12) && Display().Contains("Reading age: 12 seconds"),
+            "age advances in seconds without querying");
+        clock.WallTime -= TimeSpan.FromDays(1);
+        check(state.ReadingAge == TimeSpan.FromSeconds(12) && state.LastSuccessfulReading == firstTime,
+            "backward wall clock change cannot affect age or stored timestamp");
+        clock.Advance(TimeSpan.FromMilliseconds(47999));
+        check(Display().Contains("Reading age: 59 seconds"), "age floors fractional seconds below one minute");
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        check(Display().Contains("Reading age: 1 minute"), "age switches to whole minutes at sixty seconds");
+        clock.Advance(TimeSpan.FromSeconds(60));
+        state.Apply(Result(null));
+        check(state.LastReading == first && state.LastSuccessfulReading == firstTime &&
+            state.ReadingAge == TimeSpan.FromMinutes(2) && state.IsStale && !state.IsConnected,
+            "communication failure preserves last reading and its original timestamp and age");
+        check(Display().Contains("Battery: 75% (STALE)") && Display().Contains("Voltage: 3864 mV") &&
+            Display().Contains("Status: Disconnected / Unavailable") && Display().Contains("Reading age: 2 minutes"),
+            "cached display labels stale data and minutes while disconnected");
+        clock.WallTime += TimeSpan.FromDays(3);
+        state.Apply(Result(null));
+        check(state.LastSuccessfulReading == firstTime && state.ReadingAge == TimeSpan.FromMinutes(2),
+            "repeated failure and forward wall clock change preserve successful timestamp and monotonic age");
+        var second = new BatteryReading(3750);
+        state.Apply(Result(second));
+        check(state.LastReading == second && state.LastSuccessfulReading == clock.GetLocalNow() &&
+            state.ReadingAge == TimeSpan.Zero && state.IsConnected && !state.IsStale && !Display().Contains("STALE"),
+            "recovery replaces reading and timestamp and clears stale status");
+        clock.Advance(TimeSpan.FromSeconds(60));
+        state.Apply(Result(first));
+        check(state.LastReading == first && state.LastSuccessfulReading == clock.GetLocalNow() &&
+            state.ReadingAge == TimeSpan.Zero, "multiple successful readings each reset timestamp and age");
+    }
+
+    private static void CheckMonitoringRefresh(Action<bool, string> check)
+    {
+        var clock = new ControlledClock();
+        int calls = 0;
+        using var live = new InteractiveRefresh(_ =>
+        {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            if (++calls == 3) throw new IOException("Synthetic communication failure");
+            return calls == 2 ? null : new BatteryReading(3864 - calls);
+        }, clock);
+        void CollectLive(TimeSpan now)
+        {
+            if (!SpinWait.SpinUntil(() => live.Update(now) is not null, TimeSpan.FromSeconds(5)))
+                throw new TimeoutException("Monitoring result was not collected");
+        }
+        live.Update(TimeSpan.Zero);
+        CollectLive(TimeSpan.Zero);
+        var initialTime = live.State.LastSuccessfulReading;
+        check(live.State.IsConnected && live.State.ReadingAge == TimeSpan.Zero,
+            "startup refresh publishes successful monitoring state");
+        live.RequestManual();
+        live.Update(TimeSpan.FromSeconds(2));
+        CollectLive(TimeSpan.FromSeconds(2));
+        check(live.State.IsStale && live.State.LastSuccessfulReading == initialTime,
+            "manual failed result marks cached reading stale without advancing timestamp");
+        live.ToggleAutomatic();
+        live.Update(TimeSpan.FromSeconds(3));
+        CollectLive(TimeSpan.FromSeconds(3));
+        check(live.State.IsStale && live.State.LastSuccessfulReading == initialTime,
+            "automatic query exception preserves stale state and timestamp");
+        live.Update(TimeSpan.FromSeconds(8));
+        CollectLive(TimeSpan.FromSeconds(8));
+        check(live.State.IsConnected && !live.State.IsStale && live.State.LastReading?.Millivolts == 3860 &&
+            live.State.LastSuccessfulReading > initialTime && live.State.ReadingAge == TimeSpan.Zero,
+            "scheduled automatic recovery updates data and timestamps and clears stale status");
+        live.RequestManual();
+        live.Update(TimeSpan.FromSeconds(9));
+        CollectLive(TimeSpan.FromSeconds(9));
+        check(live.State.LastReading?.Millivolts == 3859 && live.State.ReadingAge == TimeSpan.Zero,
+            "manual success during automatic mode updates monitoring state");
+        live.ToggleAutomatic();
+        clock.Advance(TimeSpan.FromMinutes(2));
+        live.Update(TimeSpan.FromHours(1));
+        check(calls == 5 && live.State.ReadingAge == TimeSpan.FromMinutes(2) && live.State.IsConnected,
+            "age advances while automatic mode is OFF without extra queries or invented disconnects");
+        live.RequestManual();
+        live.Update(TimeSpan.FromHours(1) + TimeSpan.FromSeconds(1));
+        CollectLive(TimeSpan.FromHours(1) + TimeSpan.FromSeconds(1));
+        check(calls == 6 && !live.Automatic && live.State.LastReading?.Millivolts == 3858 &&
+            live.State.LastSuccessfulReading == clock.GetLocalNow() && live.State.ReadingAge == TimeSpan.Zero,
+            "manual success while automatic mode is OFF resets timestamp and age");
+    }
+
+    private static void CheckQueryCompletionTime(Action<bool, string> check)
+    {
+        var clock = new ControlledClock();
+        using var captured = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        clock.TimestampCaptured = () =>
+        {
+            captured.Set();
+            if (!release.Wait(TimeSpan.FromSeconds(5)))
+                throw new TimeoutException("Synthetic completion timestamp was not released");
+        };
+        using var refresh = new InteractiveRefresh(_ => new BatteryReading(3864), clock);
+        var completionTime = clock.GetLocalNow();
+        refresh.Update(TimeSpan.Zero);
+        try
+        {
+            check(captured.Wait(TimeSpan.FromSeconds(5)), "successful worker captures its completion timestamp");
+            check(refresh.State.LastReading is null, "in-flight query does not publish incomplete state");
+            clock.Advance(TimeSpan.FromSeconds(12));
+            clock.TimestampCaptured = null;
+        }
+        finally { release.Set(); }
+        if (!SpinWait.SpinUntil(() => refresh.Update(TimeSpan.FromSeconds(12)) is not null,
+                TimeSpan.FromSeconds(5)))
+            throw new TimeoutException("Delayed completion was not collected");
+        check(refresh.State.LastSuccessfulReading == completionTime &&
+            refresh.State.ReadingAge == TimeSpan.FromSeconds(12),
+            "delayed UI collection retains actual query completion time and elapsed age");
     }
 
     private sealed class FakeTransport(byte[] response, string failure = "") : IFeatureTransport
