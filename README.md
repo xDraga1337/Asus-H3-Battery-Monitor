@@ -16,26 +16,34 @@ For more in depth  details, usage, limitations, measured battery data, etc.. che
 
 The battery reader is functional on Windows.
 
-Battery percentage mapping is currently approximate, and charging-state handling is still experimental.
+Battery percentages are approximate. Voltage readings have not been independently
+verified with a multimeter, and charging detection is unconfirmed.
+
+## v0.0.3 Alpha
+
+The release executable is `publish/AsusH3BatteryMonitor.exe`. The console
+updates changed rows in place and shows the last successful reading, its age,
+and stale data after a failed query. Configurable automatic refresh is available: **I** cycles
+5/15/30/60 seconds. **L** toggles optional CSV battery logging (OFF by default),
+storing fresh successful readings in repository `logs/` during development.
+Standalone copies use Local AppData, or `ASUSH3_LOG_DIRECTORY` when configured.
+**R**, **A**, and **Q** retain their existing controls.
+See [release notes](RELEASE_NOTES.md).
 
 ## Development build
-
-Development toward v0.0.3 includes configurable automatic refresh: **I** cycles
-5/15/30/60 seconds; **R**, **A**, and **Q** retain their existing controls.
-Version metadata remains `0.0.2-alpha`; this is not a release.
 
 From Windows PowerShell in the repository root:
 
 ```powershell
 .\build-dev.ps1
-.\dev\AsusH3BatteryMonitor.exe --self-test
-.\dev\AsusH3BatteryMonitor.exe
+.\dev\AsusH3BatteryMonitor_dev.exe --self-test
+.\dev\AsusH3BatteryMonitor_dev.exe
 ```
 
 The script selects a stable .NET 10 SDK (preferring
 `C:\Users\M\.dotnet\dotnet.exe`), runs offline self-tests, publishes a
 self-contained single-file Windows x64 EXE, then tests that EXE. A failed build
-removes `dev/AsusH3BatteryMonitor.exe` to avoid leaving a stale result. Generated
+removes `dev/AsusH3BatteryMonitor_dev.exe` to avoid leaving a stale result. Generated
 files under `dev/` and `tmp/` stay local. See [usage and build details](docs/USAGE.md).
 
 ## License
