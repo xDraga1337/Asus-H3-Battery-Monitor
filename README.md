@@ -10,7 +10,7 @@ Current version:
 
 For more in depth  details, usage, limitations, measured battery data, etc.. check out:
 
-[AsusH3BatteryMonitor v0.0.2 Alpha README](docs/USAGE.md)
+[AsusH3BatteryMonitor README](docs/USAGE.md)
 
 ## Status
 
